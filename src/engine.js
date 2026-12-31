@@ -477,6 +477,7 @@ class Engine {
     if (fresh) { if (!hasLocal) this.index.saveNow(); return; }
     try {
       const remoto = await this.tg.findLatestIndex(hasLocal ? this.config.lastBackupMsgId : null);
+      if (this._remotoCifrado(remoto)) { migrarCategorias(this.index, this.log); return; }
       if (remoto && !remoto.igual) {
         if (!hasLocal) {
           this.index.fromJSON(remoto.data);
@@ -496,6 +497,25 @@ class Engine {
   _arqBase() { return path.join(this.dataDir, 'indice-base.json'); }
   _lerBase() { try { return JSON.parse(fs.readFileSync(this._arqBase(), 'utf8')); } catch { return null; } }
   _gravarBase(json) { try { fs.writeFileSync(this._arqBase(), JSON.stringify(json)); } catch {} }
+
+  /** Remote snapshot is encrypted and the key is not here yet: keep the vault envelope
+   *  (so a fresh machine can be prompted for the password) and apply nothing. */
+  _remotoCifrado(remoto) {
+    if (!remoto || !remoto.cifrado) return false;
+    const atual = this.index.meta.cifra;
+    if (remoto.vault && !(this.tg && this.tg.chave) && JSON.stringify(atual) !== JSON.stringify(remoto.vault)) {
+      this.index.meta.cifra = remoto.vault;
+      this.index.changed();
+      this._emit();
+    }
+    return true;
+  }
+
+  /** A vault exists in the index but this PC has no password: a local (perhaps empty)
+   *  index must not replace the remote one, and plaintext writes must stop. */
+  _indexBloqueado() {
+    return !!(this.index.meta.cifra && this.tg && !this.tg.chave);
+  }
 
   /** Junta o índice que outro computador salvou no canal com o deste computador. */
   _aplicarRemoto(remoto) {
@@ -537,6 +557,7 @@ class Engine {
       if (!this.tg || !this.tg.peer) return false;
       const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
       this._ultimaBusca = Date.now();
+      if (this._remotoCifrado(remoto)) { this._emit(); return false; }
       if (!remoto || remoto.igual) { this._emit(); return false; }
       this._aplicarRemoto(remoto);
       return true;
@@ -701,7 +722,7 @@ class Engine {
     const pa = this.pastas;
     this.server = new DriveServer({
       index: this.index, storage: this.tg, token: this.token, log: this.log, onActivity: () => this._emit(),
-      ganchos: { chaveCifra: () => (this.config.cifrar && this.tg && this.tg.chave) || null, podeAbrirCifrado: () => !!(this.tg && this.tg.chave), canalPara: (p) => pa.canalPara(p), aoCriarPasta: (p) => pa.aoCriarPasta(p), aoMover: (a, b, c) => pa.aoMover(a, b, c), antesDeApagar: (p) => pa.antesDeApagar(p), aoListar: (arqs) => { if (this.tg) this.tg.preaquecer(arqs); this.miniaturas.priorizar(arqs); } },
+      ganchos: { chaveCifra: () => (this.config.cifrar && this.tg && this.tg.chave) || null, podeAbrirCifrado: () => !!(this.tg && this.tg.chave), cofreBloqueado: () => this._indexBloqueado(), canalPara: (p) => pa.canalPara(p), aoCriarPasta: (p) => pa.aoCriarPasta(p), aoMover: (a, b, c) => pa.aoMover(a, b, c), antesDeApagar: (p) => pa.antesDeApagar(p), aoListar: (arqs) => { if (this.tg) this.tg.preaquecer(arqs); this.miniaturas.priorizar(arqs); } },
     });
     await this.server.listen(0);
     this.log('Local server ready on port', this.server.port);
@@ -862,6 +883,7 @@ class Engine {
     if (!this.tg || !this.tg.peer || this._backingUp) return Promise.resolve();
     this._backingUp = true;
     return this._serial(async () => {
+      if (this._indexBloqueado()) { this.log('Index backup skipped: vault locked (enter the password to unlock).'); return; }
       // antes de salvar, junta o que outro computador tenha mudado (para não apagar o trabalho dele)
       try {
         const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
